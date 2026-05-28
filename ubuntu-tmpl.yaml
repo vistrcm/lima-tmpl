@@ -1,0 +1,165 @@
+# Ubuntu development VM template for Lima
+# Usage: limactl start ubuntu-dev.yaml
+
+base:
+  - github:lima-vm/lima/templates/_images/ubuntu-26.04.yaml
+
+# VM Type - vz is optimal for Apple Silicon
+vmType: "vz"
+
+# # Resource allocation
+cpus: 2
+memory: "4GiB"
+disk: "20GiB"
+
+# No predefined mounts - specify via CLI
+
+# Essential development tools
+provision:
+  - mode: system
+    # This script defines the host.docker.internal hostname when hostResolver is disabled.
+    # It is also needed for lima 0.8.2 and earlier, which does not support hostResolver.hosts.
+    # Names defined in /etc/hosts inside the VM are not resolved inside containers when
+    # using the hostResolver; use hostResolver.hosts instead (requires lima 0.8.3 or later).
+    script: |
+      #!/bin/sh
+      sed -i 's/host.lima.internal.*/host.lima.internal host.docker.internal/' /etc/hosts
+  - mode: system
+    # install docker
+    script: |
+      #!/bin/bash
+      set -eux -o pipefail
+      export DEBIAN_FRONTEND=noninteractive
+      if ! command -v docker >/dev/null 2>&1; then
+        curl -fsSL https://get.docker.com | sh
+      fi
+
+      usermod -a -G docker {{.User}}
+  - mode: system
+    # install required dev tools
+    script: |
+      #!/bin/bash
+      set -eux -o pipefail
+      export DEBIAN_FRONTEND=noninteractive
+
+      # Update system
+      apt-get update
+      apt-get upgrade -y
+
+      # Install essential tools
+      apt-get install -y \
+        ca-certificates \
+        vim \
+        git \
+        nodejs \
+        npm \
+        zsh \
+        ripgrep \
+        clang \
+        golang-go \
+        libbpf-dev \
+        llvm \
+        whois \
+        imagemagick \
+        librsvg2-bin \
+        icoutils \
+        inkscape \
+        net-tools \
+        protobuf-compiler \
+        gpg \
+        sudo \
+        wget \
+        curl
+
+      # Claude Code: signed apt repo, rolling latest channel.
+      install -dm 755 /etc/apt/keyrings
+      curl -fsSL https://downloads.claude.ai/keys/claude-code.asc \
+        -o /etc/apt/keyrings/claude-code.asc
+      gpg --show-keys --with-colons /etc/apt/keyrings/claude-code.asc \
+        | grep -q "fpr:::::::::31DDDE24DDFAB679F42D7BD2BAA929FF1A7ECACE:"
+      echo "deb [signed-by=/etc/apt/keyrings/claude-code.asc] https://downloads.claude.ai/claude-code/apt/latest latest main" \
+        > /etc/apt/sources.list.d/claude-code.list
+
+      # mise
+      install -dm 755 /etc/apt/keyrings
+      wget -qO - https://mise.jdx.dev/gpg-key.pub \
+        | gpg --dearmor \
+        | tee /etc/apt/keyrings/mise-archive-keyring.gpg >/dev/null
+      arch="$(dpkg --print-architecture)"
+      echo "deb [signed-by=/etc/apt/keyrings/mise-archive-keyring.gpg arch=${arch}] https://mise.jdx.dev/deb stable main" \
+        > /etc/apt/sources.list.d/mise.list
+
+      apt-get update
+      apt-get install -y claude-code mise
+
+      # clojure apt install -y curl rlwrap openjdk-26-jdk-headless
+      tmpdir="$(mktemp -d)"
+      curl -fsSL -o "${tmpdir}/linux-install.sh" https://github.com/clojure/brew-install/releases/latest/download/linux-install.sh
+      bash "${tmpdir}/linux-install.sh"
+      rm -rf "${tmpdir}"
+
+      loginctl terminate-user {{.User}} || true
+
+  - mode: user
+    script: |
+      #!/bin/bash
+      set -eux -o pipefail
+
+      add_shell_line() {
+        local file="$1"
+        local marker="$2"
+        local line="$3"
+        touch "${file}"
+        grep -Fq "${marker}" "${file}" || echo "${line}" >> "${file}"
+      }
+
+      for shell_profile in ~/.profile ~/.bashrc ~/.zshrc; do
+        add_shell_line "${shell_profile}" '$HOME/.local/bin' 'export PATH="$HOME/.local/bin:$PATH"'
+      done
+      export PATH="$HOME/.local/bin:$PATH"
+
+      # Basic git config
+      git config --global init.defaultBranch main
+
+      # install uv
+      curl -LsSf https://astral.sh/uv/install.sh | sh
+
+      # Install latest Codex and Pi with user-writable global npm prefix.
+      curl -fsSL https://chatgpt.com/codex/install.sh | sh
+      npm config set prefix "$HOME/.local"
+      npm install -g --ignore-scripts @earendil-works/pi-coding-agent@latest
+
+      # Shell configuration
+      add_shell_line ~/.profile "CLAUDE_CONFIG_DIR" 'export CLAUDE_CONFIG_DIR="{{.Home}}/.claude"'
+      add_shell_line ~/.bashrc "CLAUDE_CONFIG_DIR" 'export CLAUDE_CONFIG_DIR="{{.Home}}/.claude"'
+      add_shell_line ~/.zshrc "CLAUDE_CONFIG_DIR" 'export CLAUDE_CONFIG_DIR="{{.Home}}/.claude"'
+
+      add_shell_line ~/.bashrc "mise activate bash" 'eval "$(mise activate bash)"'
+      add_shell_line ~/.zshrc "mise activate zsh" 'eval "$(mise activate zsh)"'
+
+probes:
+  - script: |
+      #!/bin/bash
+      set -eux -o pipefail
+      if ! timeout 30s bash -c "until command -v docker >/dev/null 2>&1; do sleep 3; done"; then
+        echo >&2 "docker is not installed yet"
+        exit 1
+      fi
+    hint: See "/var/log/cloud-init-output.log" in the guest
+  - script: |
+      #!/bin/bash
+      set -eux -o pipefail
+      export PATH="{{.Home}}/.local/bin:$PATH"
+      if ! timeout 30s bash -c "until command -v claude >/dev/null 2>&1 && command -v codex >/dev/null 2>&1 && command -v pi >/dev/null 2>&1; do sleep 3; done"; then
+        echo >&2 "claude, codex, or pi is not installed yet"
+        exit 1
+      fi
+      claude --version
+      codex --version
+      PI_SKIP_VERSION_CHECK=1 pi --version
+    hint: See "/var/log/cloud-init-output.log" in the guest
+hostResolver:
+  # hostResolver.hosts requires lima 0.8.3 or later. Names defined here will also
+  # resolve inside containers, and not just inside the VM itself.
+  hosts:
+    host.docker.internal: host.lima.internal
