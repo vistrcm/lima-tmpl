@@ -1,29 +1,16 @@
 # Ubuntu development VM template for Lima
-# Usage: limactl start ubuntu-dev.yaml
+# Usage: limactl start ./ubuntu-tmpl.yaml
 
 base:
   - github:lima-vm/lima/templates/_images/ubuntu-26.04.yaml
 
-# VM Type - vz is optimal for Apple Silicon
-vmType: "vz"
-
-# # Resource allocation
+# Resource allocation
 cpus: 2
 memory: "4GiB"
 disk: "20GiB"
 
-# No predefined mounts - specify via CLI
-
 # Essential development tools
 provision:
-  - mode: system
-    # This script defines the host.docker.internal hostname when hostResolver is disabled.
-    # It is also needed for lima 0.8.2 and earlier, which does not support hostResolver.hosts.
-    # Names defined in /etc/hosts inside the VM are not resolved inside containers when
-    # using the hostResolver; use hostResolver.hosts instead (requires lima 0.8.3 or later).
-    script: |
-      #!/bin/sh
-      sed -i 's/host.lima.internal.*/host.lima.internal host.docker.internal/' /etc/hosts
   - mode: system
     # install docker
     script: |
@@ -42,9 +29,8 @@ provision:
       set -eux -o pipefail
       export DEBIAN_FRONTEND=noninteractive
 
-      # Update system
+      # Update package index
       apt-get update
-      apt-get upgrade -y
 
       # Install essential tools
       apt-get install -y \
@@ -53,7 +39,7 @@ provision:
         git \
         nodejs \
         npm \
-        zsh \
+        fish \
         ripgrep \
         clang \
         golang-go \
@@ -81,7 +67,6 @@ provision:
         > /etc/apt/sources.list.d/claude-code.list
 
       # mise
-      install -dm 755 /etc/apt/keyrings
       wget -qO - https://mise.jdx.dev/gpg-key.pub \
         | gpg --dearmor \
         | tee /etc/apt/keyrings/mise-archive-keyring.gpg >/dev/null
@@ -113,7 +98,7 @@ provision:
         grep -Fq "${marker}" "${file}" || echo "${line}" >> "${file}"
       }
 
-      for shell_profile in ~/.profile ~/.bashrc ~/.zshrc; do
+      for shell_profile in ~/.profile ~/.bashrc; do
         add_shell_line "${shell_profile}" '$HOME/.local/bin' 'export PATH="$HOME/.local/bin:$PATH"'
       done
       export PATH="$HOME/.local/bin:$PATH"
@@ -132,10 +117,36 @@ provision:
       # Shell configuration
       add_shell_line ~/.profile "CLAUDE_CONFIG_DIR" 'export CLAUDE_CONFIG_DIR="{{.Home}}/.claude"'
       add_shell_line ~/.bashrc "CLAUDE_CONFIG_DIR" 'export CLAUDE_CONFIG_DIR="{{.Home}}/.claude"'
-      add_shell_line ~/.zshrc "CLAUDE_CONFIG_DIR" 'export CLAUDE_CONFIG_DIR="{{.Home}}/.claude"'
 
       add_shell_line ~/.bashrc "mise activate bash" 'eval "$(mise activate bash)"'
-      add_shell_line ~/.zshrc "mise activate zsh" 'eval "$(mise activate zsh)"'
+
+      # fish: configure env to mirror bash (fish does not read .profile/.bashrc),
+      # then make it the default login shell. fish ships color + completions by default.
+      mkdir -p ~/.config/fish
+      fish_config=~/.config/fish/config.fish
+      add_shell_line "${fish_config}" '$HOME/.local/bin' 'fish_add_path $HOME/.local/bin'
+      add_shell_line "${fish_config}" 'fish_add_path /usr/sbin' 'fish_add_path /usr/sbin /sbin'
+      add_shell_line "${fish_config}" "CLAUDE_CONFIG_DIR" 'set -gx CLAUDE_CONFIG_DIR {{.Home}}/.claude'
+      add_shell_line "${fish_config}" "mise activate fish" 'mise activate fish | source'
+
+      # Default login shell -> fish (apt registers it in /etc/shells).
+      fish_bin="$(command -v fish)"
+      if [ "$(getent passwd "$(whoami)" | cut -d: -f7)" != "${fish_bin}" ]; then
+        sudo chsh -s "${fish_bin}" "$(whoami)"
+      fi
+
+      # `limactl shell` execs `bash -l` (a *login* shell), which reads ~/.profile,
+      # not ~/.bashrc -- and Lima's stub ~/.profile never sources ~/.bashrc. So the
+      # hand-off to fish must live in ~/.profile. Only *interactive* shells switch;
+      # non-interactive ones (e.g. `bash -lc '...'`, provisioning) skip via the $- guard.
+      if ! grep -Fq "exec fish" ~/.profile; then
+        cat >> ~/.profile <<'EOF'
+      # Hand off interactive login shells to fish (limactl shell runs `bash -l`)
+      if [ -z "$FISH_VERSION" ] && command -v fish >/dev/null 2>&1; then
+        case $- in *i*) exec fish ;; esac
+      fi
+      EOF
+      fi
 
 probes:
   - script: |
@@ -143,6 +154,10 @@ probes:
       set -eux -o pipefail
       if ! timeout 30s bash -c "until command -v docker >/dev/null 2>&1; do sleep 3; done"; then
         echo >&2 "docker is not installed yet"
+        exit 1
+      fi
+      if ! command -v fish >/dev/null 2>&1; then
+        echo >&2 "fish is not installed yet"
         exit 1
       fi
     hint: See "/var/log/cloud-init-output.log" in the guest
@@ -159,7 +174,6 @@ probes:
       PI_SKIP_VERSION_CHECK=1 pi --version
     hint: See "/var/log/cloud-init-output.log" in the guest
 hostResolver:
-  # hostResolver.hosts requires lima 0.8.3 or later. Names defined here will also
-  # resolve inside containers, and not just inside the VM itself.
+  # Names defined here resolve inside containers, not just inside the VM.
   hosts:
     host.docker.internal: host.lima.internal

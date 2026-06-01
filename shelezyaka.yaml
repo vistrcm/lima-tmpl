@@ -1,13 +1,11 @@
 # Ubuntu development VM template for Lima
-# Usage: limactl start ubuntu-dev.yaml
+# Usage: limactl start ./shelezyaka.yaml
 base:
   - ubuntu-tmpl.yaml
 
 ssh:
   forwardAgent: true
 
-vmType: "vz" # only for macOS; Linux uses 'qemu'
-mountType: "virtiofs"
 mounts:
   - location: "~/.claude"
     mountPoint: "{{.Home}}/.claude"
